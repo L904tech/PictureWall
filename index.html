@@ -1,0 +1,563 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PictureWall</title>
+<meta name="claude:search" content="PictureWall is a mixed-reality photo wall for the Meta Quest 3 built with WebXR. Photos hang on a curved wall three rows high that scrolls endlessly left and right with pinch or trigger drags, opens a photo to full size with a tap, and moves or resizes with a two-handed stretch. On a normal screen it shows a live preview you can drag and click. Similar to a gallery wall, photo carousel or VR picture viewer.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+/* VOICE: calm gallery, quiet chrome, photos are the star
+   IDEA: a picture-hanging wall in a dim gallery room
+   PICTURE: the live 3D wall itself fills the screen
+   COLOUR and TYPE: charcoal room, warm off-white frames, coral accent; Manrope
+   LAYOUT: full-bleed canvas, compact control sheet at the bottom */
+:root{color-scheme:dark;--bg:#15141a;--ink:#f3efe6;--mute:#b9b3a8;--card:rgba(24,23,30,.86);--line:rgba(243,239,230,.14);--acc:#ff6b4a}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:radial-gradient(120% 90% at 50% 35%,#2a2731 0%,#15141a 60%,#0d0c10 100%);color:var(--ink);font:16px/1.5 Manrope,system-ui,sans-serif;overflow:hidden}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+#view{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+#view:active{cursor:grabbing}
+.sheet{position:fixed;left:50%;bottom:max(16px,env(safe-area-inset-bottom));transform:translateX(-50%);width:min(560px,calc(100% - 24px));background:var(--card);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border:1px solid var(--line);border-radius:20px;padding:18px 18px 14px}
+.sheet h1{margin:0;font-size:32px;line-height:1.05;font-weight:800;letter-spacing:-.01em}
+.sheet .st{margin:4px 0 14px;color:var(--mute);font-size:14px}
+.row{display:flex;flex-wrap:wrap;gap:8px}
+.btn{appearance:none;border:1px solid var(--line);background:rgba(243,239,230,.06);color:var(--ink);font:600 15px/1 Manrope,system-ui,sans-serif;min-height:44px;padding:0 16px;border-radius:12px;display:inline-flex;align-items:center;cursor:pointer}
+.btn:hover{background:rgba(243,239,230,.12)}
+.btn:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.btn.primary{background:var(--acc);border-color:var(--acc);color:#1b0f0b;flex:1 1 220px;justify-content:center;font-weight:800}
+.btn[disabled]{opacity:.45;cursor:not-allowed}
+.help{margin:14px 0 0;padding:0;list-style:none;display:grid;gap:4px;font-size:13px;color:var(--mute)}
+.help b{color:var(--ink);font-weight:600}
+.min{position:absolute;top:10px;right:10px;width:44px;height:44px;border:0;background:none;color:var(--mute);font-size:22px;cursor:pointer;border-radius:10px}
+.sheet.small .help,.sheet.small .st{display:none}
+input[type=file]{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+</style>
+<canvas id="view" aria-label="Photo wall preview: drag to scroll, click a photo to open it"></canvas>
+<section class="sheet" id="sheet">
+  <button class="min" id="min" aria-label="Collapse panel">–</button>
+  <h1>PictureWall</h1>
+  <p class="st" id="status">Getting the wall ready…</p>
+  <div class="row">
+    <button class="btn primary" id="enter" disabled>Checking for mixed reality…</button>
+    <label class="btn" for="pick" tabindex="0" id="pickLbl">Choose photos</label>
+    <input type="file" id="pick" accept="image/*" multiple>
+    <button class="btn" id="demo">Sample photos</button>
+  </div>
+  <ul class="help">
+    <li><b>Scroll:</b> pinch (or pull the trigger) and drag sideways, then let go to glide. On a controller, the thumbstick also scrolls.</li>
+    <li><b>Open a photo:</b> pinch it briefly. Swipe for the next photo, and pinch again to go back to the wall.</li>
+    <li><b>Move and resize:</b> pinch with both hands, then pull apart or together, raise or lower, push or pull.</li>
+  </ul>
+</section>
+
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+{
+const $ = id => document.getElementById(id);
+const statusEl = $('status');
+const say = t => { statusEl.textContent = t; };
+
+/* ---------- storage (best effort) ---------- */
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+};
+const idb = (() => {
+  let p = null;
+  const open = () => p || (p = new Promise((res, rej) => {
+    const r = indexedDB.open('picturewall', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('photos', { autoIncrement: true });
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  }));
+  const tx = async (mode, fn) => {
+    const db = await open();
+    return new Promise((res, rej) => {
+      const t = db.transaction('photos', mode); const req = fn(t.objectStore('photos'));
+      t.oncomplete = () => res(req && req.result); t.onerror = () => rej(t.error);
+    });
+  };
+  return { all: () => tx('readonly', s => s.getAll()), clear: () => tx('readwrite', s => s.clear()), add: v => tx('readwrite', s => s.add(v)) };
+})();
+
+/* ---------- renderer & scene ---------- */
+const canvas = $('view');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setClearColor(0x000000, 0);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+const aniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(60, 1, 0.05, 50);
+const wall = new THREE.Group(); scene.add(wall);
+
+const ROWS = 3, CELL_W = 0.48, CELL_H = 0.36, GAP = 0.05, HALF_ARC = 1.25;
+const TW = 448, TH = 348, PAD = 24, BORDER = 8;
+const PW = CELL_W * TW / (TW - 2 * PAD), PH = CELL_H * TH / (TH - 2 * PAD);
+const tileGeo = new THREE.PlaneGeometry(PW, PH);
+const layout = Object.assign({ radius: 2.0, height: 1.45, scale: 1.0 }, store.get('pw-layout', {}));
+const saveLayout = () => store.set('pw-layout', layout);
+
+let photos = [];
+let scrollCols = 0, vel = 0, dim = 1, dimTarget = 1;
+const pool = []; let active = [];
+const hoverAmt = new Map();
+
+/* ---------- image helpers ---------- */
+function rr(g, x, y, w, h, r) { g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath(); }
+function fitCanvas(src, max) {
+  const k = Math.min(1, max / Math.max(src.width, src.height));
+  const c = document.createElement('canvas'); c.width = Math.round(src.width * k); c.height = Math.round(src.height * k);
+  c.getContext('2d').drawImage(src, 0, 0, c.width, c.height); return c;
+}
+function makeTileTex(src) {
+  const c = document.createElement('canvas'); c.width = TW; c.height = TH; const g = c.getContext('2d');
+  const iw = TW - 2 * PAD, ih = TH - 2 * PAD;
+  g.save(); g.shadowColor = 'rgba(0,0,0,.5)'; g.shadowBlur = 18; g.shadowOffsetY = 6;
+  g.fillStyle = '#f3efe6'; rr(g, PAD, PAD, iw, ih, 8); g.fill(); g.restore();
+  const x = PAD + BORDER, y = PAD + BORDER, w = iw - 2 * BORDER, h = ih - 2 * BORDER;
+  g.save(); rr(g, x, y, w, h, 3); g.clip();
+  const k = Math.max(w / src.width, h / src.height), dw = src.width * k, dh = src.height * k;
+  g.drawImage(src, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh); g.restore();
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = aniso; return t;
+}
+function rng(seed) { return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+function demoCanvas(i, max) {
+  const r = rng(i * 7919 + 13), portrait = i % 5 === 3;
+  const W = portrait ? Math.round(max * .75) : max, H = portrait ? max : Math.round(max * .75);
+  const c = document.createElement('canvas'); c.width = W; c.height = H; const g = c.getContext('2d');
+  const hue = Math.floor(r() * 360), kind = i % 3, hz = H * (.45 + r() * .2);
+  let sky = g.createLinearGradient(0, 0, 0, hz);
+  sky.addColorStop(0, `hsl(${hue},55%,${30 + r() * 30}%)`); sky.addColorStop(1, `hsl(${(hue + 40) % 360},80%,${75 + r() * 12}%)`);
+  g.fillStyle = sky; g.fillRect(0, 0, W, H);
+  const sx = W * (.2 + r() * .6), sy = hz * (.45 + r() * .4), sr = Math.min(W, H) * (.05 + r() * .06);
+  g.fillStyle = `hsla(${(hue + 50) % 360},100%,92%,.95)`; g.beginPath(); g.arc(sx, sy, sr, 0, 7); g.fill();
+  if (kind === 1) {
+    const sea = g.createLinearGradient(0, hz, 0, H);
+    sea.addColorStop(0, `hsl(${(hue + 190) % 360},45%,40%)`); sea.addColorStop(1, `hsl(${(hue + 200) % 360},50%,14%)`);
+    g.fillStyle = sea; g.fillRect(0, hz, W, H - hz);
+    g.fillStyle = `hsla(${(hue + 50) % 360},100%,90%,.5)`;
+    for (let k = 0; k < 26; k++) { const yy = hz + (H - hz) * (k / 26) ** 1.4, ww = sr * (1.6 - k / 30) * (0.5 + r()); g.fillRect(sx - ww / 2, yy, ww, 2 + k * .25); }
+  } else {
+    for (let L = 0; L < 4; L++) {
+      const base = hz + (H - hz) * (L / 4) * .9, amp = H * (.16 - L * .03), light = 46 - L * 11;
+      g.fillStyle = `hsl(${(hue + 200 + L * 12) % 360},${30 + L * 8}%,${light}%)`;
+      g.beginPath(); g.moveTo(0, H); let yv = base - amp * r();
+      for (let x = 0; x <= W; x += W / 40) { yv += (r() - .5) * amp * (kind === 0 ? .6 : .2); yv = Math.min(base + amp * .2, Math.max(base - amp, yv)); g.lineTo(x, yv); }
+      g.lineTo(W, H); g.fill();
+      if (kind === 2 && L === 3) for (let k = 0; k < 18; k++) { const tx = r() * W, ty = base + r() * (H - base) * .4, th = H * (.08 + r() * .1); g.beginPath(); g.moveTo(tx, ty - th); g.lineTo(tx - th * .28, ty); g.lineTo(tx + th * .28, ty); g.fill(); }
+    }
+  }
+  return c;
+}
+function setPhotos(list) {
+  for (const p of photos) p.tex.dispose();
+  photos = list; scrollCols = 0; vel = 0; hoverAmt.clear();
+}
+function loadDemos() {
+  const list = [];
+  for (let i = 0; i < 24; i++) list.push({ tex: makeTileTex(demoCanvas(i, 600)), getFull: async () => demoCanvas(i, 1600) });
+  setPhotos(list);
+  say('24 sample photos (generated landscapes). Choose photos to use your own album.');
+}
+function photoFromBlob(blob, tileSrc) {
+  return { tex: makeTileTex(tileSrc), getFull: async () => { const b = await createImageBitmap(blob); const c = fitCanvas(b, 2048); b.close && b.close(); return c; } };
+}
+async function loadFiles(files) {
+  files = [...files].filter(f => f.type.startsWith('image/'));
+  if (!files.length) return;
+  const list = []; let saved = true;
+  try { await idb.clear(); } catch (e) { saved = false; }
+  for (let i = 0; i < files.length; i++) {
+    say(`Preparing photo ${i + 1} of ${files.length}…`);
+    try {
+      const bmp = await createImageBitmap(files[i]);
+      const c = fitCanvas(bmp, 1600); bmp.close && bmp.close();
+      const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', .88));
+      if (saved) { try { await idb.add({ blob, name: files[i].name }); } catch (e) { saved = false; } }
+      list.push(photoFromBlob(blob, c));
+    } catch (e) { /* skip unreadable file */ }
+  }
+  if (!list.length) { say('Those files could not be read. Try JPEG or PNG photos.'); return; }
+  setPhotos(list);
+  say(`${list.length} photo${list.length > 1 ? 's' : ''} on the wall${saved ? ', saved for next time' : ''}.`);
+}
+async function loadSaved() {
+  try {
+    const rows = await idb.all();
+    if (!rows || !rows.length) return false;
+    const list = [];
+    for (let i = 0; i < rows.length; i++) {
+      say(`Loading your photos… ${i + 1} of ${rows.length}`);
+      try { const b = await createImageBitmap(rows[i].blob); const c = fitCanvas(b, 640); b.close && b.close(); list.push(photoFromBlob(rows[i].blob, c)); } catch (e) {}
+    }
+    if (!list.length) return false;
+    setPhotos(list); say(`${list.length} saved photos on the wall.`); return true;
+  } catch (e) { return false; }
+}
+
+/* ---------- wall layout ---------- */
+const mod = (a, n) => ((a % n) + n) % n;
+const wrap = a => Math.atan2(Math.sin(a), Math.cos(a));
+function getSlot(k) {
+  if (!pool[k]) { const m = new THREE.Mesh(tileGeo, new THREE.MeshBasicMaterial({ transparent: true, depthWrite: false })); m.visible = false; wall.add(m); pool[k] = m; }
+  return pool[k];
+}
+function layoutWall(dt, hovered, pressed) {
+  const N = photos.length, s = layout.scale, R = layout.radius;
+  const pitch = (CELL_W + GAP) * s, rowPitch = (CELL_H + GAP) * s;
+  dim += (dimTarget - dim) * Math.min(1, dt * 8);
+  let k = 0; active = [];
+  if (N) {
+    const span = HALF_ARC * R / pitch;
+    const c0 = Math.floor(scrollCols - span) - 1, c1 = Math.ceil(scrollCols + span) + 1;
+    for (let col = c0; col <= c1; col++) {
+      const a = (col - scrollCols) * pitch / R;
+      if (Math.abs(a) > HALF_ARC + .05) continue;
+      const fade = Math.min(1, Math.max(0, (HALF_ARC - Math.abs(a)) / .35));
+      for (let row = 0; row < ROWS; row++) {
+        const key = col + ':' + row, idx = mod(col * ROWS + row, N);
+        let h = hoverAmt.get(key) || 0;
+        h += ((hovered.has(key) ? 1 : 0) - h) * Math.min(1, dt * 12);
+        if (h < .002 && !hovered.has(key)) hoverAmt.delete(key); else hoverAmt.set(key, h);
+        const m = getSlot(k++), r = R - .06 * h * s, sc = s * (1 + .07 * h) * (pressed.has(key) ? .95 : 1);
+        m.visible = true;
+        m.position.set(Math.sin(a) * r, layout.height + (1 - row) * rowPitch, -Math.cos(a) * r);
+        m.rotation.set(0, -a, 0); m.scale.setScalar(sc);
+        m.material.map = photos[idx].tex; m.material.opacity = fade * dim;
+        m.renderOrder = Math.round(h * 10);
+        m.userData = { key, idx, a };
+        active.push(m);
+      }
+    }
+  }
+  for (; k < pool.length; k++) pool[k].visible = false;
+}
+
+/* ---------- pointers (XR controllers / hands, mouse) ---------- */
+const raycaster = new THREE.Raycaster();
+const invQ = new THREE.Quaternion();
+const pointers = [];
+const lineGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -1)]);
+const lineMat = new THREE.LineBasicMaterial({ color: 0xf3efe6, transparent: true, opacity: .35 });
+const retGeo = new THREE.RingGeometry(.007, .012, 28);
+const retMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: .9, depthTest: false });
+function mkPointer(kind) { return { kind, ray: new THREE.Ray(), pos: new THREE.Vector3(), valid: false, selecting: false, mode: null, hit: null, hover: null, src: null, maxMove: 0, t0: 0 }; }
+
+function updateRay(p) {
+  if (p.kind === 'xr') {
+    p.obj.updateMatrixWorld(true);
+    p.pos.setFromMatrixPosition(p.obj.matrixWorld);
+    p.ray.origin.copy(p.pos); p.ray.direction.set(0, 0, -1).transformDirection(p.obj.matrixWorld);
+  } else { raycaster.setFromCamera(p.ndc, camera); p.ray.copy(raycaster.ray); }
+}
+function hitTile(p) {
+  if (!active.length) return null;
+  raycaster.ray.copy(p.ray); raycaster.far = 20;
+  for (const h of raycaster.intersectObjects(active, false)) {
+    const u = h.uv.x, v = h.uv.y;
+    if (u > PAD / TW && u < 1 - PAD / TW && v > PAD / TH && v < 1 - PAD / TH && h.object.material.opacity > .3)
+      return { mesh: h.object, idx: h.object.userData.idx, key: h.object.userData.key, point: h.point, dist: h.distance };
+  }
+  return null;
+}
+function cylAngle(p) {
+  wall.updateMatrixWorld(true);
+  const o = wall.worldToLocal(p.ray.origin.clone());
+  invQ.copy(wall.quaternion).invert();
+  const d = p.ray.direction.clone().applyQuaternion(invQ), R = layout.radius;
+  const A = d.x * d.x + d.z * d.z, B = 2 * (o.x * d.x + o.z * d.z), C = o.x * o.x + o.z * o.z - R * R, D = B * B - 4 * A * C;
+  if (A < 1e-6 || D < 0) return null;
+  const t = (-B + Math.sqrt(D)) / (2 * A); if (t < 0) return null;
+  return Math.atan2(o.x + t * d.x, -(o.z + t * d.z));
+}
+const yawOf = p => Math.atan2(p.ray.direction.x, -p.ray.direction.z);
+function pulse(p, v, ms) { try { p.src && p.src.gamepad && p.src.gamepad.hapticActuators && p.src.gamepad.hapticActuators[0] && p.src.gamepad.hapticActuators[0].pulse(v, ms); } catch (e) {} }
+
+let stretch = null;
+function down(p) {
+  p.selecting = true; p.t0 = performance.now(); p.maxMove = 0; updateRay(p);
+  const other = pointers.find(q => q !== p && q.selecting && q.mode !== 'spent' && q.kind === 'xr');
+  if (other && p.kind === 'xr') { startStretch(other, p); return; }
+  if (zoom.open) { p.mode = 'zoom'; p.yaw0 = yawOf(p); return; }
+  p.mode = 'scroll'; p.hit = hitTile(p); p.a0 = cylAngle(p); p.scroll0 = scrollCols; vel = 0;
+}
+function up(p) {
+  if (!p.selecting) return;
+  p.selecting = false;
+  const dt = performance.now() - p.t0, mode = p.mode; p.mode = null;
+  if (mode === 'stretch') { endStretch(p); return; }
+  if (mode === 'scroll' && p.hit && p.maxMove < .05 && dt < 500) { vel = 0; openZoom(p.hit, p); }
+  if (mode === 'zoom') {
+    if (p.maxMove < .05 && dt < 500) closeZoom();
+    else settleSwipe();
+  }
+  p.hit = null;
+}
+function startStretch(a, b) {
+  updateRay(a); updateRay(b);
+  if (a.mode === 'scroll') { scrollCols = a.scroll0; vel = 0; }
+  a.mode = b.mode = 'stretch';
+  const mid = a.pos.clone().add(b.pos).multiplyScalar(.5);
+  const ml = wall.worldToLocal(mid.clone());
+  stretch = { a, b, d0: Math.max(.05, a.pos.distanceTo(b.pos)), s0: zoom.open ? zoom.scale : layout.scale, h0: layout.height, R0: layout.radius, y0: mid.y, r0: Math.hypot(ml.x, ml.z) };
+  if (zoom.open) zoom.slide.position.x = 0;
+  pulse(a, .3, 20); pulse(b, .3, 20);
+}
+function updateStretch() {
+  const { a, b } = stretch, k = a.pos.distanceTo(b.pos) / stretch.d0;
+  if (zoom.open) { zoom.scale = THREE.MathUtils.clamp(stretch.s0 * k, .5, 2.5); return; }
+  const mid = a.pos.clone().add(b.pos).multiplyScalar(.5), ml = wall.worldToLocal(mid.clone());
+  layout.scale = THREE.MathUtils.clamp(stretch.s0 * k, .6, 1.8);
+  layout.height = THREE.MathUtils.clamp(stretch.h0 + (mid.y - stretch.y0) * 1.6, .8, 2.3);
+  layout.radius = THREE.MathUtils.clamp(stretch.R0 + (Math.hypot(ml.x, ml.z) - stretch.r0) * 2.5, 1.2, 4);
+}
+function endStretch(p) {
+  const other = stretch && (stretch.a === p ? stretch.b : stretch.a);
+  if (other && other.selecting) other.mode = 'spent';
+  stretch = null; saveLayout();
+}
+
+/* ---------- zoom view ---------- */
+const zoom = { open: false, busy: false, idx: 0, scale: 1, base: 1, w: 1, h: .75, group: new THREE.Group(), slide: new THREE.Group() };
+const zoomMat = new THREE.MeshBasicMaterial({ transparent: true });
+const frameMat = new THREE.MeshBasicMaterial({ color: 0xf3efe6, transparent: true });
+const zoomPhoto = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), zoomMat);
+const zoomFrame = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), frameMat);
+zoomFrame.position.z = -.004; zoomPhoto.renderOrder = 21; zoomFrame.renderOrder = 20;
+zoom.slide.add(zoomFrame, zoomPhoto); zoom.group.add(zoom.slide); zoom.group.visible = false; scene.add(zoom.group);
+function setZoomImage(c) {
+  if (zoomMat.map) zoomMat.map.dispose();
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = aniso;
+  zoomMat.map = t; zoomMat.needsUpdate = true;
+  const asp = c.width / c.height; let h = .72, w = h * asp;
+  if (w > 1.25) { w = 1.25; h = w / asp; }
+  zoom.w = w; zoom.h = h;
+  zoomPhoto.scale.set(w, h, 1); zoomFrame.scale.set(w + .03, h + .03, 1);
+}
+const tweens = [];
+const ease = k => 1 - Math.pow(1 - k, 3);
+function tween(dur, step, done) { tweens.push({ t: 0, dur, step, done }); }
+const headPos = new THREE.Vector3(), headQ = new THREE.Quaternion();
+function headPose() {
+  const cam = renderer.xr.isPresenting ? renderer.xr.getCamera() : camera;
+  cam.getWorldPosition(headPos); cam.getWorldQuaternion(headQ);
+}
+const tmp = new THREE.Object3D();
+async function openZoom(hit, p) {
+  if (zoom.busy || zoom.open) return;
+  zoom.busy = true; pulse(p, .5, 25);
+  let c; try { c = await photos[hit.idx].getFull(); } catch (e) { zoom.busy = false; return; }
+  setZoomImage(c); zoom.idx = hit.idx; zoom.scale = 1; zoom.slide.position.x = 0; setZoomOpacity(1);
+  headPose();
+  const f = new THREE.Vector3(0, 0, -1).applyQuaternion(headQ); f.y = 0; f.normalize();
+  const p1 = headPos.clone().addScaledVector(f, 1.1); p1.y = headPos.y - .04;
+  tmp.position.copy(p1); tmp.lookAt(headPos.x, p1.y, headPos.z); const q1 = tmp.quaternion.clone();
+  const p0 = new THREE.Vector3(), q0 = new THREE.Quaternion(); hit.mesh.getWorldPosition(p0); hit.mesh.getWorldQuaternion(q0);
+  const s0 = CELL_W * layout.scale / zoom.w;
+  zoom.group.position.copy(p0); zoom.group.quaternion.copy(q0); zoom.base = s0;
+  zoom.group.visible = true; zoom.open = true; dimTarget = .15;
+  if (!renderer.xr.isPresenting && !$('sheet').classList.contains('small')) $('min').click();
+  tween(.45, k => { zoom.group.position.lerpVectors(p0, p1, k); zoom.group.quaternion.slerpQuaternions(q0, q1, k); zoom.base = s0 + (1 - s0) * k; }, () => { zoom.busy = false; });
+}
+function closeZoom() {
+  if (zoom.busy || !zoom.open) return;
+  zoom.busy = true; dimTarget = 1;
+  let best = null;
+  for (const m of active) if (m.userData.idx === zoom.idx && (!best || Math.abs(m.userData.a) < Math.abs(best.userData.a))) best = m;
+  const p0 = zoom.group.position.clone(), q0 = zoom.group.quaternion.clone(), s0 = zoom.base * zoom.scale;
+  zoom.scale = 1;
+  const p1 = new THREE.Vector3(), q1 = q0.clone(); let s1 = .01;
+  if (best) { best.getWorldPosition(p1); best.getWorldQuaternion(q1); s1 = CELL_W * layout.scale / zoom.w; } else p1.copy(p0);
+  tween(.35, k => { zoom.group.position.lerpVectors(p0, p1, k); zoom.group.quaternion.slerpQuaternions(q0, q1, k); zoom.base = s0 + (s1 - s0) * k; if (!best) setZoomOpacity(1 - k); },
+    () => { zoom.group.visible = false; zoom.open = false; zoom.busy = false; });
+}
+function setZoomOpacity(o) { zoomMat.opacity = o; frameMat.opacity = o; }
+function settleSwipe() {
+  const off = zoom.slide.position.x, N = photos.length;
+  if (Math.abs(off) > .18 && N > 1 && !zoom.busy) stepZoom(off > 0 ? -1 : 1, off);
+  else { const x0 = off; tween(.25, k => { zoom.slide.position.x = x0 * (1 - k); }); }
+}
+function stepZoom(dir, from) {
+  if (zoom.busy) return; zoom.busy = true;
+  const x0 = from || 0, out = -dir * 1.4;
+  tween(.16, k => { zoom.slide.position.x = x0 + (out - x0) * k; setZoomOpacity(1 - k); }, async () => {
+    zoom.idx = mod(zoom.idx + dir, photos.length);
+    try { setZoomImage(await photos[zoom.idx].getFull()); } catch (e) {}
+    tween(.28, k => { zoom.slide.position.x = -out * (1 - k); setZoomOpacity(k); }, () => { zoom.busy = false; });
+  });
+}
+
+/* ---------- XR controllers ---------- */
+for (let i = 0; i < 2; i++) {
+  const c = renderer.xr.getController(i); scene.add(c);
+  const p = mkPointer('xr'); p.obj = c;
+  p.line = new THREE.Line(lineGeo, lineMat); c.add(p.line);
+  p.ret = new THREE.Mesh(retGeo, retMat); p.ret.renderOrder = 99; p.ret.visible = false; scene.add(p.ret);
+  c.addEventListener('connected', e => { p.src = e.data; p.valid = true; });
+  c.addEventListener('disconnected', () => { if (p.selecting) up(p); p.src = null; p.valid = false; p.ret.visible = false; });
+  c.addEventListener('selectstart', () => down(p));
+  c.addEventListener('selectend', () => up(p));
+  pointers.push(p);
+}
+
+/* ---------- mouse / touch preview ---------- */
+const mouse = mkPointer('mouse'); mouse.ndc = new THREE.Vector2(9, 9); pointers.push(mouse);
+const setNdc = e => { const r = canvas.getBoundingClientRect(); mouse.ndc.set((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1); mouse.valid = true; };
+canvas.addEventListener('pointermove', setNdc);
+canvas.addEventListener('pointerdown', e => { setNdc(e); canvas.setPointerCapture(e.pointerId); down(mouse); });
+canvas.addEventListener('pointerup', e => { setNdc(e); up(mouse); if (e.pointerType !== 'mouse') mouse.valid = false; });
+canvas.addEventListener('pointercancel', () => { up(mouse); mouse.valid = false; });
+canvas.addEventListener('pointerleave', e => { if (!mouse.selecting) mouse.valid = false; });
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  if (e.ctrlKey) { layout.scale = THREE.MathUtils.clamp(layout.scale * Math.exp(-e.deltaY * .01), .6, 1.8); saveLayout(); }
+  else if (zoom.open) { if (Math.abs(e.deltaX) + Math.abs(e.deltaY) > 30) stepZoom((e.deltaX || e.deltaY) > 0 ? 1 : -1); }
+  else { scrollCols += (e.deltaX || e.deltaY) * .004; vel = 0; }
+}, { passive: false });
+addEventListener('keydown', e => {
+  if (e.key === 'Escape' && zoom.open) closeZoom();
+  if (zoom.open && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) stepZoom(e.key === 'ArrowRight' ? 1 : -1);
+  else if (e.key === 'ArrowRight') vel = 4; else if (e.key === 'ArrowLeft') vel = -4;
+});
+
+/* ---------- XR session ---------- */
+const hintCanvas = document.createElement('canvas'); hintCanvas.width = 1024; hintCanvas.height = 128;
+{ const g = hintCanvas.getContext('2d'); g.fillStyle = 'rgba(20,19,26,.78)'; rr(g, 4, 4, 1016, 120, 60); g.fill();
+  g.fillStyle = '#f3efe6'; g.font = '600 34px Manrope, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText('Pinch + drag to scroll  ·  Quick pinch to open  ·  Both hands to move & resize', 512, 66); }
+const hintTex = new THREE.CanvasTexture(hintCanvas); hintTex.colorSpace = THREE.SRGBColorSpace;
+const hint = new THREE.Mesh(new THREE.PlaneGeometry(1.1, .1375), new THREE.MeshBasicMaterial({ map: hintTex, transparent: true, depthWrite: false }));
+hint.visible = false; wall.add(hint);
+let xrState = null;
+const enterBtn = $('enter');
+async function enterXR(mode) {
+  try {
+    const session = await navigator.xr.requestSession(mode, { requiredFeatures: ['local-floor'], optionalFeatures: ['hand-tracking'] });
+    await renderer.xr.setSession(session);
+    xrState = { aligned: false, frames: 0, t0: performance.now() };
+    scene.background = mode === 'immersive-vr' ? new THREE.Color(0x15141a) : null;
+    $('sheet').style.display = 'none';
+    const ref = renderer.xr.getReferenceSpace(); if (ref && ref.addEventListener) ref.addEventListener('reset', () => { if (xrState) xrState.aligned = false; });
+    session.addEventListener('end', () => {
+      xrState = null; scene.background = null; wall.position.set(0, 0, 0); wall.rotation.set(0, 0, 0);
+      zoom.open = false; zoom.busy = false; zoom.group.visible = false; dimTarget = 1; hint.visible = false; stretch = null;
+      for (const p of pointers) { p.selecting = false; p.mode = null; }
+      $('sheet').style.display = ''; resize();
+    });
+  } catch (e) { say('Could not start the session: ' + (e && e.message ? e.message : e)); }
+}
+async function checkXR() {
+  let ar = false, vr = false;
+  try { if (navigator.xr) { ar = await navigator.xr.isSessionSupported('immersive-ar'); vr = await navigator.xr.isSessionSupported('immersive-vr'); } } catch (e) {}
+  if (ar) { enterBtn.textContent = 'Enter mixed reality'; enterBtn.disabled = false; enterBtn.onclick = () => enterXR('immersive-ar'); }
+  else if (vr) { enterBtn.textContent = 'Enter VR (no passthrough)'; enterBtn.disabled = false; enterBtn.onclick = () => enterXR('immersive-vr'); }
+  else { enterBtn.textContent = 'Open in the Quest Browser for mixed reality'; enterBtn.disabled = true; }
+}
+function alignToHead() {
+  headPose();
+  const f = new THREE.Vector3(0, 0, -1).applyQuaternion(headQ);
+  wall.position.set(headPos.x, 0, headPos.z);
+  wall.rotation.set(0, Math.atan2(-f.x, -f.z), 0);
+  xrState.aligned = true;
+}
+
+/* ---------- main loop ---------- */
+function resize() {
+  if (renderer.xr.isPresenting) return;
+  const w = innerWidth, h = innerHeight; renderer.setSize(w, h, false);
+  camera.aspect = w / h; camera.fov = w < h ? 80 : 62;
+  const sh = $('sheet').offsetHeight || 0;
+  camera.setViewOffset(w, h, 0, Math.round(Math.min(sh * .55, h * .3)), w, h);
+  camera.updateProjectionMatrix();
+}
+new ResizeObserver(() => resize()).observe($('sheet'));
+addEventListener('resize', resize); resize();
+let last = performance.now();
+const hovered = new Set(), pressed = new Set();
+renderer.setAnimationLoop(() => {
+  const now = performance.now(), dt = Math.min(.05, (now - last) / 1000); last = now;
+  if (!renderer.xr.isPresenting) { camera.position.set(0, layout.height, 0); camera.rotation.set(0, 0, 0); camera.updateMatrixWorld(); }
+  if (xrState) {
+    xrState.frames++;
+    if (!xrState.aligned && xrState.frames > 3) alignToHead();
+    const age = (now - xrState.t0) / 1000;
+    hint.visible = age < 14;
+    hint.material.opacity = Math.min(1, Math.max(0, (14 - age) / 2));
+    hint.position.set(0, layout.height - 1.5 * (CELL_H + GAP) * layout.scale - .12, -layout.radius + .02);
+  }
+  for (const p of pointers) if (p.valid) updateRay(p);
+  if (stretch) updateStretch();
+  for (const p of pointers) {
+    if (!p.selecting) continue;
+    if (p.mode === 'scroll' && p.a0 != null) {
+      const a = cylAngle(p);
+      if (a != null) {
+        const pitch = (CELL_W + GAP) * layout.scale, d = wrap(a - p.a0);
+        const ns = p.scroll0 - d * layout.radius / pitch;
+        p.maxMove = Math.max(p.maxMove, Math.abs(d * layout.radius));
+        if (dt > 0) vel += ((ns - scrollCols) / dt - vel) * .35;
+        scrollCols = ns;
+      }
+    } else if (p.mode === 'zoom' && !zoom.busy) {
+      const d = wrap(yawOf(p) - p.yaw0);
+      p.maxMove = Math.max(p.maxMove, Math.abs(d) * 1.1);
+      zoom.slide.position.x = d * 1.3;
+    }
+  }
+  // thumbsticks
+  for (const p of pointers) {
+    const gp = p.src && p.src.gamepad; if (!gp || gp.axes.length < 4) continue;
+    const ax = gp.axes[2];
+    if (zoom.open) { if (Math.abs(ax) > .7 && !p.latch) { p.latch = true; stepZoom(ax > 0 ? 1 : -1); } else if (Math.abs(ax) < .3) p.latch = false; }
+    else if (Math.abs(ax) > .15) { vel = 0; scrollCols += Math.sign(ax) * (Math.abs(ax) - .15) * dt * 6; }
+  }
+  const dragging = pointers.some(p => p.selecting && p.mode === 'scroll');
+  if (!dragging) { vel = THREE.MathUtils.clamp(vel, -14, 14); scrollCols += vel * dt; vel *= Math.exp(-dt * 2.4); if (Math.abs(vel) < .01) vel = 0; }
+  // hover & reticles
+  hovered.clear(); pressed.clear();
+  for (const p of pointers) {
+    let h = null;
+    if (p.valid && !zoom.open && !stretch) h = hitTile(p);
+    const key = h ? h.key : null;
+    if (key && key !== p.hover && !p.selecting) pulse(p, .12, 10);
+    p.hover = key;
+    if (key && (!p.selecting || p.maxMove < .05)) hovered.add(key);
+    if (p.selecting && p.mode === 'scroll' && p.hit && p.maxMove < .05) pressed.add(p.hit.key);
+    if (p.kind === 'xr') {
+      p.line.visible = p.valid;
+      let dist = 1.2;
+      if (h) { p.ret.visible = true; p.ret.position.copy(h.point).addScaledVector(p.ray.direction, -.01); p.ret.lookAt(p.ray.origin); dist = h.dist; }
+      else p.ret.visible = false;
+      p.line.scale.z = dist;
+    }
+  }
+  canvas.style.cursor = mouse.selecting ? 'grabbing' : (mouse.hover ? 'pointer' : 'grab');
+  layoutWall(dt, hovered, pressed);
+  for (let i = tweens.length - 1; i >= 0; i--) {
+    const tw = tweens[i]; tw.t += dt; const k = Math.min(1, tw.t / tw.dur); tw.step(ease(k));
+    if (k >= 1) { tweens.splice(i, 1); tw.done && tw.done(); }
+  }
+  if (zoom.group.visible) zoom.group.scale.setScalar(zoom.base * zoom.scale);
+  renderer.render(scene, camera);
+});
+
+/* ---------- UI ---------- */
+$('pick').addEventListener('change', e => { loadFiles(e.target.files); e.target.value = ''; });
+$('pickLbl').addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('pick').click(); } });
+$('demo').addEventListener('click', async () => { try { await idb.clear(); } catch (e) {} loadDemos(); });
+$('min').addEventListener('click', () => { const s = $('sheet').classList.toggle('small'); $('min').textContent = s ? '+' : '–'; $('min').setAttribute('aria-label', s ? 'Expand panel' : 'Collapse panel'); });
+checkXR();
+loadSaved().then(ok => { if (!ok) loadDemos(); });
+}
+</script>
+</body>
+</html>
