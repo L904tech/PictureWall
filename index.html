@@ -37,7 +37,8 @@ body{margin:0;background:radial-gradient(120% 90% at 50% 35%,#2a2731 0%,#15141a 
 .help b{color:var(--ink);font-weight:600}
 .min{position:absolute;top:10px;right:10px;width:44px;height:44px;border:0;background:none;color:var(--mute);font-size:22px;cursor:pointer;border-radius:10px}
 .sheet.small .help,.sheet.small .st{display:none}
-input[type=file]{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+input[type=file]{position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0}
+.ver{margin:8px 0 0;font-size:11.5px;color:var(--mute)}
 </style>
 <canvas id="view" aria-label="Photo wall preview: drag to scroll, click a photo to open it"></canvas>
 <section class="sheet" id="sheet">
@@ -46,10 +47,11 @@ input[type=file]{position:absolute;width:1px;height:1px;opacity:0;pointer-events
   <p class="st" id="status">Getting the wall ready…</p>
   <div class="row">
     <button class="btn primary" id="enter" disabled>Checking for mixed reality…</button>
-    <label class="btn" for="pick" tabindex="0" id="pickLbl">Choose photos</label>
-    <input type="file" id="pick" accept="image/*" multiple>
+    <button class="btn" id="pickLbl" type="button">Choose photos</button>
+    <input type="file" id="pick" accept="image/*,.jpg,.jpeg,.png,.webp,.gif,.heic" multiple>
     <button class="btn" id="demo">Sample photos</button>
   </div>
+  <p class="ver">Version 10 Dec 20:50</p>
   <ul class="help">
     <li><b>Scroll:</b> pinch (or pull the trigger) and drag sideways, then let go to glide. On a controller, the thumbstick also scrolls.</li>
     <li><b>Open a photo:</b> pinch it briefly. Swipe for the next photo, and pinch again to go back to the wall.</li>
@@ -57,7 +59,7 @@ input[type=file]{position:absolute;width:1px;height:1px;opacity:0;pointer-events
   </ul>
 </section>
 
-<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"}}</script>
+<script type="importmap">{"imports":{"three":"./vendor/three.module.min.js"}}</script>
 <script type="module">
 import * as THREE from 'three';
 {
@@ -552,7 +554,12 @@ renderer.setAnimationLoop(() => {
 
 /* ---------- UI ---------- */
 $('pick').addEventListener('change', e => { loadFiles(e.target.files); e.target.value = ''; });
-$('pickLbl').addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('pick').click(); } });
+// A real button that opens the picker directly: the Quest Browser ignored taps on the old label
+$('pickLbl').addEventListener('click', () => {
+  if (renderer.xr.isPresenting) { say('Leave mixed reality first, then choose photos.'); return; }
+  say('Opening the photo picker…');
+  try { if ($('pick').showPicker) $('pick').showPicker(); else $('pick').click(); } catch (e) { $('pick').click(); }
+});
 $('demo').addEventListener('click', async () => { try { await idb.clear(); } catch (e) {} loadDemos(); });
 $('min').addEventListener('click', () => { const s = $('sheet').classList.toggle('small'); $('min').textContent = s ? '+' : '–'; $('min').setAttribute('aria-label', s ? 'Expand panel' : 'Collapse panel'); });
 checkXR();
