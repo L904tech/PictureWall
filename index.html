@@ -3,6 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#15141a">
+<link rel="icon" href="icons/icon-192.png">
 <title>PictureWall</title>
 <meta name="claude:search" content="PictureWall is a mixed-reality photo wall for the Meta Quest 3 built with WebXR. Photos hang on a curved wall three rows high that scrolls endlessly left and right with pinch or trigger drags, opens a photo to full size with a tap, and moves or resizes with a two-handed stretch. On a normal screen it shows a live preview you can drag and click. Similar to a gallery wall, photo carousel or VR picture viewer.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -53,7 +56,7 @@ input[type=file]{position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:
     <input type="file" id="browse" multiple>
     <button class="btn" id="demo">Sample photos</button>
   </div>
-  <p class="ver">Version 10 Dec 21:02</p>
+  <p class="ver">Version 10 Dec 21:30</p>
   <ul class="help">
     <li><b>Scroll:</b> pinch (or pull the trigger) and drag sideways, then let go to glide. On a controller, the thumbstick also scrolls.</li>
     <li><b>Open a photo:</b> pinch it briefly. Swipe for the next photo, and pinch again to go back to the wall.</li>
@@ -575,6 +578,10 @@ $('min').addEventListener('click', () => { const s = $('sheet').classList.toggle
 checkXR();
 loadSaved().then(ok => { if (!ok) loadDemos(); });
 }
+
+// installable app + offline use
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) {}
 </script>
 </body>
 </html>
